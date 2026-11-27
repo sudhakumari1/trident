@@ -1060,8 +1060,8 @@ func (d *NASQtreeStorageDriver) publishQtreeShare(
 	// Ensure the parent flex-vol has the correct export policy and rules applied.
 	// When multiple Trident installations share an SVM + storagePrefix (economy qtree pools),
 	// the FlexVol may already be assigned to another backend's trident-<uuid> export policy.
-	// Reassigning it to this backend's policy steals NFS access from the other cluster's nodes
-	// (GH#1188 / CPE-14437). If another Trident-managed policy is already on the FlexVol,
+	// Reassigning it to this backend's policy steals NFS access from the other cluster's nodes.
+	// If another Trident-managed policy is already on the FlexVol,
 	// only ensure this node is present on that policy and skip VolumeModifyExportPolicy.
 	flexVolPolicyName := backendPolicyName
 	var applyFlexvolPolicy func() error
@@ -1838,8 +1838,8 @@ func (d *NASQtreeStorageDriver) findFlexvolForQtree(
 	}
 
 	// With autoExportPolicy, skip FlexVols already claimed by another Trident backend's
-	// trident-<uuid> export policy. Reusing those pools causes FlexVol policy steal on Publish
-	// (GH#1188 / CPE-14437). Prefer creating our own FlexVol instead.
+	// trident-<uuid> export policy. Reusing those pools causes FlexVol policy steal on Publish.
+	// Prefer creating our own FlexVol instead.
 	ourBackendPolicy := ""
 	if d.Config.AutoExportPolicy && d.backendUUID != "" {
 		ourBackendPolicy = getExportPolicyName(d.backendUUID)
