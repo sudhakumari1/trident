@@ -396,8 +396,13 @@ func FlexVolInfoFromRestAttrsHelper(volume *models.Volume) (*Volume, error) {
 	if volume.Name != nil {
 		v.Name = *volume.Name
 	}
-	if volume.Nas != nil && volume.Nas.Path != nil {
-		v.JunctionPath = *volume.Nas.Path
+	if volume.Nas != nil {
+		if volume.Nas.Path != nil {
+			v.JunctionPath = *volume.Nas.Path
+		}
+		if volume.Nas.ExportPolicy != nil && volume.Nas.ExportPolicy.Name != nil {
+			v.ExportPolicy = *volume.Nas.ExportPolicy.Name
+		}
 	}
 	if volume.Guarantee != nil && volume.Guarantee.Type != nil {
 		v.SpaceReserve = *volume.Guarantee.Type
@@ -1333,6 +1338,7 @@ func (d OntapAPIREST) VolumeListByAttrs(ctx context.Context, volumeAttrs *Volume
 		"guarantee.type",
 		"snapshot_policy.name",
 		"nas.path",
+		"nas.export_policy.name",
 	}
 
 	// Work around ONTAP REST bug where guarantee type is not filtered properly by ignoring it in the query.

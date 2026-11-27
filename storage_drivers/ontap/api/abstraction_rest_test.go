@@ -5776,6 +5776,7 @@ func TestVolumeListByAttrs_Additional(t *testing.T) {
 				"guarantee.type",
 				"snapshot_policy.name",
 				"nas.path",
+				"nas.export_policy.name",
 			}
 			rsi.EXPECT().VolumeListByAttrs(ctx, tt.volumeAttrs, expectedFields).Return(tt.mockResponse, tt.mockError)
 

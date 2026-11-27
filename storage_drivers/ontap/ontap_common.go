@@ -420,6 +420,12 @@ func getExportPolicyName(backendUUID string) string {
 	return fmt.Sprintf("trident-%s", backendUUID)
 }
 
+// isForeignTridentFlexVolPolicy reports whether existingPolicy is a Trident-managed
+// backend export policy (trident-<uuid>) that belongs to a different backend than ours.
+func isForeignTridentFlexVolPolicy(existingPolicy, ourBackendPolicy string) bool {
+	return strings.HasPrefix(existingPolicy, "trident-") && existingPolicy != ourBackendPolicy
+}
+
 func getEmptyExportPolicyName(storagePrefix string) string {
 	return fmt.Sprintf("%sempty", storagePrefix)
 }

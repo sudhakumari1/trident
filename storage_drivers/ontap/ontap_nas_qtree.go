@@ -65,6 +65,7 @@ type NASQtreeStorageDriver struct {
 	API                              api.OntapAPI
 	AWSAPI                           awsapi.AWSAPI
 	telemetry                        *Telemetry
+	backendUUID                      string
 	quotaResizeMap                   *quotaResizeMap
 	flexvolNamePrefix                string
 	flexvolExportPolicy              string
@@ -259,6 +260,7 @@ func (d *NASQtreeStorageDriver) Initialize(
 	}
 
 	// Set up the autosupport heartbeat
+	d.backendUUID = backendUUID
 	d.telemetry = NewOntapTelemetry(ctx, d)
 	d.telemetry.Telemetry = tridentconfig.OrchestratorTelemetry
 	d.telemetry.TridentBackendUUID = backendUUID
@@ -1056,21 +1058,42 @@ func (d *NASQtreeStorageDriver) publishQtreeShare(
 	}
 
 	// Ensure the parent flex-vol has the correct export policy and rules applied.
-	// Use ensureNodeAccessForPolicyAndApply to hold the lock for both rule creation and policy assignment.
-	applyFlexvolPolicy := func() error {
-		// Name path: QtreeExists just resolved the parent flexvol by name, and its UUID is not stored on the qtree.
-		if err := d.API.VolumeModifyExportPolicy(ctx, flexvol, "", backendPolicyName); err != nil {
-			err = fmt.Errorf("error modifying flexvol export policy; %v", err)
+	// When multiple Trident installations share an SVM + storagePrefix (economy qtree pools),
+	// the FlexVol may already be assigned to another backend's trident-<uuid> export policy.
+	// Reassigning it to this backend's policy steals NFS access from the other cluster's nodes
+	// (GH#1188 / CPE-14437). If another Trident-managed policy is already on the FlexVol,
+	// only ensure this node is present on that policy and skip VolumeModifyExportPolicy.
+	flexVolPolicyName := backendPolicyName
+	var applyFlexvolPolicy func() error
+	if flexVolInfo, volErr := d.API.VolumeInfo(ctx, flexvol); volErr != nil {
+		return fmt.Errorf("error reading flexvol %s for export policy; %v", flexvol, volErr)
+	} else if flexVolInfo != nil {
+		existing := flexVolInfo.ExportPolicy
+		if isForeignTridentFlexVolPolicy(existing, backendPolicyName) {
 			Logc(ctx).WithFields(LogFields{
-				"FlexVol":      flexvol,
-				"ExportPolicy": backendPolicyName,
-			}).Error(err)
-			return err
+				"FlexVol":        flexvol,
+				"ExistingPolicy": existing,
+				"BackendPolicy":  backendPolicyName,
+			}).Info("FlexVol already has another Trident export policy; adding node access without reassignment.")
+			flexVolPolicyName = existing
 		}
-		return nil
+	}
+	if flexVolPolicyName == backendPolicyName {
+		applyFlexvolPolicy = func() error {
+			// Name path: QtreeExists just resolved the parent flexvol by name, and its UUID is not stored on the qtree.
+			if err := d.API.VolumeModifyExportPolicy(ctx, flexvol, "", backendPolicyName); err != nil {
+				err = fmt.Errorf("error modifying flexvol export policy; %v", err)
+				Logc(ctx).WithFields(LogFields{
+					"FlexVol":      flexvol,
+					"ExportPolicy": backendPolicyName,
+				}).Error(err)
+				return err
+			}
+			return nil
+		}
 	}
 
-	return ensureNodeAccessForPolicyAndApply(ctx, targetNode, d.API, &d.Config, backendPolicyName, applyFlexvolPolicy)
+	return ensureNodeAccessForPolicyAndApply(ctx, targetNode, d.API, &d.Config, flexVolPolicyName, applyFlexvolPolicy)
 }
 
 // Unpublish the volume from the host specified in publishInfo.  This method may or may not be running on the host
@@ -1814,6 +1837,14 @@ func (d *NASQtreeStorageDriver) findFlexvolForQtree(
 		}
 	}
 
+	// With autoExportPolicy, skip FlexVols already claimed by another Trident backend's
+	// trident-<uuid> export policy. Reusing those pools causes FlexVol policy steal on Publish
+	// (GH#1188 / CPE-14437). Prefer creating our own FlexVol instead.
+	ourBackendPolicy := ""
+	if d.Config.AutoExportPolicy && d.backendUUID != "" {
+		ourBackendPolicy = getExportPolicyName(d.backendUUID)
+	}
+
 	// Check each candidate FlexVol for eligibility.
 	// Lock each FlexVol BEFORE reading its size/quota data to prevent TOCTOU races.
 	// If a FlexVol is suitable, return with the lock still held (caller inherits it).
@@ -1823,6 +1854,22 @@ func (d *NASQtreeStorageDriver) findFlexvolForQtree(
 			continue
 		}
 		volName := volume.Name
+
+		// Resolve export policy (list attrs may omit it on some code paths).
+		existingPolicy := volume.ExportPolicy
+		if ourBackendPolicy != "" && existingPolicy == "" {
+			if volInfo, volErr := d.API.VolumeInfo(ctx, volName); volErr == nil && volInfo != nil {
+				existingPolicy = volInfo.ExportPolicy
+			}
+		}
+		if ourBackendPolicy != "" && isForeignTridentFlexVolPolicy(existingPolicy, ourBackendPolicy) {
+			Logc(ctx).WithFields(LogFields{
+				"flexvol":        volName,
+				"existingPolicy": existingPolicy,
+				"backendPolicy":  ourBackendPolicy,
+			}).Info("Skipping FlexVol owned by another Trident export policy.")
+			continue
+		}
 
 		// Lock this FlexVol before checking capacity/qtree count
 		lockedFlexvol := d.flexvolLocks.LockWithGuard(volName)

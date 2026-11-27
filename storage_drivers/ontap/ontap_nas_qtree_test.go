@@ -1560,6 +1560,7 @@ func TestPublishQtreeShare_LegacyVolumeWithEmptyPolicyInConfig_Success(t *testin
 	// Return node ip rules when asked for them
 	mockAPI.EXPECT().ExportRuleList(gomock.Any(), backendPolicy).Return(map[int]string{1: "1.1.1.1"}, nil).Times(2)
 	mockAPI.EXPECT().QtreeModifyExportPolicy(ctx, qtreeName, flexVolName, backendPolicy).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeInfo(ctx, flexVolName).Return(&api.Volume{Name: flexVolName, ExportPolicy: backendPolicy}, nil)
 	mockAPI.EXPECT().VolumeModifyExportPolicy(ctx, flexVolName, "", backendPolicy).AnyTimes().Return(nil).Times(1)
 
 	// This handles the case where the customer originally created and mounted a volume in trident version <=23.01
@@ -1604,6 +1605,7 @@ func TestPublishQtreeShare_WithEmptyPolicy_Success(t *testing.T) {
 	mockAPI.EXPECT().ExportRuleCreate(gomock.Any(), gomock.Any(), nodeIP,
 		gomock.Any()).After(ruleListCall2).Return(nil)
 	mockAPI.EXPECT().QtreeModifyExportPolicy(ctx, qtreeName, flexVolName, qtreeName).AnyTimes().Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, flexVolName).Return(&api.Volume{Name: flexVolName, ExportPolicy: flexVolPolicy}, nil)
 	mockAPI.EXPECT().VolumeModifyExportPolicy(ctx, flexVolName, "", flexVolPolicy).AnyTimes().Return(nil)
 
 	// Ensure auto export policy is enabled and CIDRs set
@@ -1645,6 +1647,7 @@ func TestPublishQtreeShare_WithBackendPolicy_Success(t *testing.T) {
 	mockAPI.EXPECT().ExportRuleCreate(gomock.Any(), gomock.Any(), nodeIP,
 		gomock.Any()).After(ruleListCall2).Return(nil)
 	mockAPI.EXPECT().QtreeModifyExportPolicy(ctx, qtreeName, flexVolName, backendPolicy).AnyTimes().Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, flexVolName).Return(&api.Volume{Name: flexVolName, ExportPolicy: backendPolicy}, nil)
 	mockAPI.EXPECT().VolumeModifyExportPolicy(ctx, flexVolName, "", backendPolicy).AnyTimes().Return(nil)
 
 	// Ensure auto export policy is enabled and CIDRs set
@@ -1661,6 +1664,7 @@ func TestPublishQtreeShare_WithBackendPolicy_Success(t *testing.T) {
 	mockAPI.EXPECT().ExportRuleList(gomock.Any(), backendPolicy).Return(map[int]string{1: "1.1.1.1"}, nil)
 	mockAPI.EXPECT().ExportRuleList(gomock.Any(), backendPolicy).Return(map[int]string{1: "1.1.1.1"}, nil)
 	mockAPI.EXPECT().QtreeModifyExportPolicy(ctx, qtreeName, flexVolName, backendPolicy).AnyTimes().Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, flexVolName).Return(&api.Volume{Name: flexVolName, ExportPolicy: backendPolicy}, nil)
 	mockAPI.EXPECT().VolumeModifyExportPolicy(ctx, flexVolName, "", backendPolicy).AnyTimes().Return(nil)
 
 	// Ensure auto export policy is enabled and CIDRs set
@@ -1669,6 +1673,50 @@ func TestPublishQtreeShare_WithBackendPolicy_Success(t *testing.T) {
 
 	result = driver.publishQtreeShare(ctx, qtreeName, flexVolName, volConfig, &publishInfo)
 	assert.NoError(t, result, "Expected no error in publishQtreeShare, got error")
+}
+
+func TestPublishQtreeShare_OtherTridentFlexVolPolicy_DoesNotSteal(t *testing.T) {
+	qtreeName := "testQtree"
+	flexVolName := "testFlexVol"
+	backendPolicy := getExportPolicyName(BackendUUID)
+	otherPolicy := "trident-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	nodeIP := "1.1.1.1"
+
+	nodes := []*models.Node{{Name: "node1", IPs: []string{nodeIP}}}
+	publishInfo := models.VolumePublishInfo{
+		BackendUUID: BackendUUID,
+		Unmanaged:   false,
+		Nodes:       nodes,
+		HostName:    "node1",
+	}
+	volConfig := &storage.VolumeConfig{ExportPolicy: getEmptyExportPolicyName("trident")}
+
+	mockAPI, driver := newMockOntapNasQtreeDriver(t)
+	mockAPI.EXPECT().ExportPolicyExists(ctx, gomock.Any()).AnyTimes().Return(true, nil)
+	mockAPI.EXPECT().ExportRuleList(gomock.Any(), qtreeName).Return(map[int]string{1: nodeIP}, nil)
+	mockAPI.EXPECT().ExportRuleList(gomock.Any(), otherPolicy).Return(map[int]string{}, nil)
+	mockAPI.EXPECT().ExportRuleCreate(gomock.Any(), otherPolicy, nodeIP, gomock.Any()).Return(nil)
+	mockAPI.EXPECT().QtreeModifyExportPolicy(ctx, qtreeName, flexVolName, qtreeName).Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, flexVolName).Return(&api.Volume{Name: flexVolName, ExportPolicy: otherPolicy}, nil)
+	// Must NOT reassign FlexVol away from the other backend's policy.
+	mockAPI.EXPECT().VolumeModifyExportPolicy(ctx, gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	driver.Config.AutoExportPolicy = true
+	driver.Config.AutoExportCIDRs = []string{"0.0.0.0/0"}
+
+	result := driver.publishQtreeShare(ctx, qtreeName, flexVolName, volConfig, &publishInfo)
+	assert.NoError(t, result)
+	assert.Equal(t, qtreeName, volConfig.ExportPolicy)
+	assert.NotEqual(t, backendPolicy, otherPolicy)
+}
+
+func TestIsForeignTridentFlexVolPolicy(t *testing.T) {
+	ours := getExportPolicyName(BackendUUID)
+	assert.False(t, isForeignTridentFlexVolPolicy("", ours))
+	assert.False(t, isForeignTridentFlexVolPolicy("default", ours))
+	assert.False(t, isForeignTridentFlexVolPolicy(getEmptyExportPolicyName("trident_"), ours))
+	assert.False(t, isForeignTridentFlexVolPolicy(ours, ours))
+	assert.True(t, isForeignTridentFlexVolPolicy("trident-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", ours))
 }
 
 func TestPublishQtreeShare_WithUnmanagedPublishInfo(t *testing.T) {
@@ -2244,6 +2292,83 @@ func TestFindFlexvolForQtree_Success_OneEligibleVolume(t *testing.T) {
 		assert.Equal(t, eligibleVolume.Name, lockedFlexvol.Name(), "Expected one eligible flexvol name to match")
 	}
 	assert.NoError(t, result, "Expected no error, got error")
+}
+
+func TestFindFlexvolForQtree_SkipsForeignTridentExportPolicy(t *testing.T) {
+	mockAPI, driver := newMockOntapNasQtreeDriver(t)
+	driver.flexvolNamePrefix = "test_"
+	driver.backendUUID = BackendUUID
+	driver.Config.AutoExportPolicy = true
+
+	isEncrypt := new(false)
+	volAttrs := &api.Volume{
+		Aggregates:      []string{"aggr1"},
+		Encrypt:         isEncrypt,
+		Name:            "test_*",
+		SnapshotDir:     new(false),
+		SnapshotPolicy:  "snapshotPolicy",
+		SpaceReserve:    "none",
+		SnapshotReserve: 10,
+		TieringPolicy:   "",
+	}
+
+	foreign := &api.Volume{
+		Name:         "test_foreign",
+		JunctionPath: "/test_foreign",
+		ExportPolicy: "trident-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+	}
+	ours := &api.Volume{
+		Name:         "test_ours",
+		JunctionPath: "/test_ours",
+		ExportPolicy: getExportPolicyName(BackendUUID),
+	}
+
+	mockAPI.EXPECT().VolumeListByAttrs(ctx, volAttrs).Return(api.Volumes{foreign, ours}, nil)
+	// Foreign FlexVol must not be probed for qtree capacity.
+	mockAPI.EXPECT().QtreeCount(ctx, foreign.Name).Times(0)
+	mockAPI.EXPECT().QtreeCount(ctx, ours.Name).Return(0, nil)
+
+	lockedFlexvol, result := driver.findFlexvolForQtree(
+		ctx, "aggr1", "none", "snapshotPolicy",
+		"", "10", false, isEncrypt,
+		false, 0, 0,
+	)
+
+	assert.NoError(t, result)
+	assert.NotNil(t, lockedFlexvol)
+	if lockedFlexvol != nil {
+		defer lockedFlexvol.Unlock()
+		assert.Equal(t, ours.Name, lockedFlexvol.Name())
+	}
+}
+
+func TestFindFlexvolForQtree_SkipsForeignWhenExportPolicyFetched(t *testing.T) {
+	mockAPI, driver := newMockOntapNasQtreeDriver(t)
+	driver.flexvolNamePrefix = "test_"
+	driver.backendUUID = BackendUUID
+	driver.Config.AutoExportPolicy = true
+
+	isEncrypt := new(false)
+	listed := &api.Volume{
+		Name:         "test_listed",
+		JunctionPath: "/test_listed",
+		// ExportPolicy omitted from list response — force VolumeInfo lookup.
+	}
+
+	mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Return(api.Volumes{listed}, nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, listed.Name).Return(&api.Volume{
+		Name: listed.Name, ExportPolicy: "trident-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+	}, nil)
+	mockAPI.EXPECT().QtreeCount(ctx, gomock.Any()).Times(0)
+
+	lockedFlexvol, result := driver.findFlexvolForQtree(
+		ctx, "aggr1", "none", "snapshotPolicy",
+		"", "10", false, isEncrypt,
+		false, 0, 0,
+	)
+
+	assert.NoError(t, result)
+	assert.Nil(t, lockedFlexvol, "foreign FlexVol should be skipped so Create can open a new pool")
 }
 
 func TestFindFlexvolForQtree_Success_MultipleEligibleVolume(t *testing.T) {
